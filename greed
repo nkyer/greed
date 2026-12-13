@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+pollInterval = 0.02
+disabledPollInterval = 0.25
+stableCount = 2
+maxRatio = 2.4
+neighborRatio = 3.5
+tolerance = 16
+settleMax = 0.6
+tabuTtl = 8
+pauseTtl = 2.5
+minGain = 0.05
+minHelp = 0.02
+candidateCount = 12
+directions = ("left", "right", "up", "down")
+systemBinDirs = ("/usr/bin", "/usr/local/bin", "/bin")
+startPattern = re.compile(r"^\s*autostart\s*=\s*\[\s*(#.*)?$")
+endPattern = re.compile(r"^\s*\]")
+entryPattern = re.compile(r'^(\s*)"((?:[^"\\]|\\.)*)"\s*,?\s*(#.*)?$')
+
+stateDir = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "greed",
+)
+disabledFile = os.path.join(stateDir, "disabled")
+lockPath = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "greed.lock")
+
+
+def logMessage(*args):
+    print("greed:", *args, file=sys.stderr, flush=True)
+
+
+def runCommand(*args):
+    return subprocess.run(args, capture_output=True, text=True).stdout
+
+
+def notify(text):
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "greed", "greed", text])
+
+
+def isDisabled():
+    return os.path.exists(disabledFile)
+
+
+def isRunning():
+    handle = open(lockPath, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return True
+    finally:
+        handle.close()
+    return False
+
+
+def setEnabled(enabled):
+    os.makedirs(stateDir, exist_ok=True)
+    if enabled:
+        if os.path.exists(disabledFile):
+            os.remove(disabledFile)
+    else:
+        open(disabledFile, "w").close()
+
+
+def takeSnapshot():
+    try:
+        data = json.loads(runCommand("umbriel", "windows", "--json"))
+    except Exception:
+        return None
+    byWorkspace, activeId = {}, None
+    for win in data:
+        if win.get("active"):
+            activeId = win["id"]
+        if (win["visible"] and not win["floating"] and not win["minimized"]
+                and not win["fullscreen"] and not win["scratchpad"]):
+            byWorkspace.setdefault(win["workspace"], {})[win["id"]] = win
+    return byWorkspace, activeId
+
+
+def windowArea(win):
+    return win["w"] * win["h"]
+
+
+def geometryOf(wins):
+    return tuple(sorted((w["id"], w["x"], w["y"], w["w"], w["h"]) for w in wins.values()))
+
+
+def bucketOf(value):
+    return round(math.log(value) * 8)
+
+
+def areaSignature(wins):
+    return tuple(sorted(bucketOf(windowArea(w)) for w in wins.values()))
+
+
+def sizeRatio(wins):
+    areas = [windowArea(w) for w in wins.values()]
+    return max(areas) / min(areas) if areas else 1
+
+
+def penaltyOf(areas):
+    logs = [math.log(a) for a in areas]
+    mean = sum(logs) / len(logs)
+    return sum((x - mean) ** 2 for x in logs)
+
+
+def scoreOf(wins):
+    return penaltyOf([windowArea(w) for w in wins.values()])
+
+
+def overlapOf(a0, a1, b0, b1):
+    return min(a1, b1) - max(a0, b0)
+
+
+def adjacentTo(win, direction, wins):
+    result = []
+    for other in wins.values():
+        if other["id"] == win["id"]:
+            continue
+        if direction == "right":
+            ok = (abs(other["x"] - (win["x"] + win["w"])) <= tolerance
+                  and overlapOf(win["y"], win["y"] + win["h"], other["y"], other["y"] + other["h"]) > tolerance)
+        elif direction == "left":
+            ok = (abs((other["x"] + other["w"]) - win["x"]) <= tolerance
+                  and overlapOf(win["y"], win["y"] + win["h"], other["y"], other["y"] + other["h"]) > tolerance)
+        elif direction == "down":
+            ok = (abs(other["y"] - (win["y"] + win["h"])) <= tolerance
+                  and overlapOf(win["x"], win["x"] + win["w"], other["x"], other["x"] + other["w"]) > tolerance)
+        else:
+            ok = (abs((other["y"] + other["h"]) - win["y"]) <= tolerance
+                  and overlapOf(win["x"], win["x"] + win["w"], other["x"], other["x"] + other["w"]) > tolerance)
+        if ok:
+            result.append(other)
+    return result
+
+
+def siblingOf(wins, win):
+    for other in wins.values():
+        if other["id"] == win["id"]:
+            continue
+        if (abs(other["x"] - win["x"]) <= tolerance and abs(other["w"] - win["w"]) <= tolerance
+                and (abs(other["y"] - (win["y"] + win["h"])) <= tolerance
+                     or abs(win["y"] - (other["y"] + other["h"])) <= tolerance)):
+            return other
+        if (abs(other["y"] - win["y"]) <= tolerance and abs(other["h"] - win["h"]) <= tolerance
+                and (abs(other["x"] - (win["x"] + win["w"])) <= tolerance
+                     or abs(win["x"] - (other["x"] + other["w"])) <= tolerance)):
+            return other
+    return None
+
+
+def chooseLocalMove(wins, tabu, now):
+    signature = areaSignature(wins)
+    best = None
+    for win in wins.values():
+        for direction in directions:
+            for neighbor in adjacentTo(win, direction, wins):
+                ratio = windowArea(neighbor) / windowArea(win)
+                if ratio < neighborRatio or tabu.get((signature, bucketOf(windowArea(win)), direction), 0) > now:
+                    continue
+                candidate = (ratio, win["id"], direction)
+                if best is None or candidate > best:
+                    best = candidate
+    return best
+
+
+def chooseReinsertMove(wins, tabu, now):
+    current = scoreOf(wins)
+    ids = sorted(wins, key=lambda i: windowArea(wins[i]))
+    signature = areaSignature(wins)
+    best = None
+    for winId in ids[:candidateCount]:
+        win = wins[winId]
+        sibling = siblingOf(wins, win)
+        if not sibling:
+            continue
+        for targetId in ids[-candidateCount:]:
+            if targetId in (winId, sibling["id"]):
+                continue
+            key = (signature, "reinsert", bucketOf(windowArea(win)), bucketOf(windowArea(wins[targetId])))
+            if tabu.get(key, 0) > now:
+                continue
+            areas = []
+            for otherId, other in wins.items():
+                if otherId == winId:
+                    continue
+                area = windowArea(other)
+                if otherId == sibling["id"]:
+                    area += windowArea(win)
+                if otherId == targetId:
+                    areas += [area / 2, area / 2]
+                else:
+                    areas.append(area)
+            penalty = penaltyOf(areas)
+            if penalty < current - minGain and (best is None or penalty < best[0]):
+                best = (penalty, winId, targetId, key)
+    return best
+
+
+def waitSettled(workspace):
+    previous, same, current = None, 0, None
+    deadline = time.time() + settleMax
+    while time.time() < deadline:
+        snapshot = takeSnapshot()
+        current = snapshot[0].get(workspace) if snapshot else None
+        if not current:
+            return None
+        geometry = geometryOf(current)
+        same = same + 1 if geometry == previous else 0
+        if same >= 2:
+            return current
+        previous = geometry
+        time.sleep(0.015)
+    return current
+
+
+def reinsertWindow(workspace, winId, targetId, activeId):
+    runCommand("umbriel", "msg", "window-toggle-floating", winId)
+    runCommand("umbriel", "msg", "window-focus", targetId)
+    runCommand("umbriel", "msg", "window-toggle-floating", winId)
+    result = waitSettled(workspace)
+    for _ in range(2):
+        if result and winId in result:
+            break
+        runCommand("umbriel", "msg", "window-toggle-floating", winId)
+        result = waitSettled(workspace)
+    if activeId and result and activeId in result:
+        runCommand("umbriel", "msg", "window-focus", activeId)
+    return result
+
+
+def runDaemon():
+    lockHandle = open(lockPath, "a")
+    try:
+        fcntl.flock(lockHandle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        logMessage("already running")
+        return 1
+    lastSeen, pausedUntil, tabu = {}, {}, {}
+    reinsertEnabled, reinsertFailures = True, 0
+    wasDisabled = False
+    while True:
+        if isDisabled():
+            if not wasDisabled:
+                logMessage("disabled")
+                wasDisabled = True
+            lastSeen.clear()
+            pausedUntil.clear()
+            time.sleep(disabledPollInterval)
+            continue
+        if wasDisabled:
+            logMessage("enabled")
+            wasDisabled = False
+        snapshot = takeSnapshot()
+        if not snapshot:
+            time.sleep(pollInterval)
+            continue
+        byWorkspace, activeId = snapshot
+        now = time.time()
+        acted = False
+        for workspace, wins in byWorkspace.items():
+            if len(wins) < 3:
+                continue
+            signature = geometryOf(wins)
+            previous = lastSeen.get(workspace)
+            count = previous[1] + 1 if previous and previous[0] == signature else 0
+            lastSeen[workspace] = (signature, count)
+            if sizeRatio(wins) <= maxRatio:
+                pausedUntil.pop(workspace, None)
+                continue
+            pauseInfo = pausedUntil.get(workspace)
+            if pauseInfo and pauseInfo[0] == signature and now < pauseInfo[1]:
+                continue
+            if count < stableCount:
+                continue
+
+            move = chooseLocalMove(wins, tabu, now)
+            if move:
+                ratio, winId, direction = move
+                beforeSignature = areaSignature(wins)
+                beforeBucket = bucketOf(windowArea(wins[winId]))
+                beforeScore = scoreOf(wins)
+                runCommand("umbriel", "msg", "window-focus", winId)
+                runCommand("umbriel", "msg", "window-move-" + direction)
+                if activeId and activeId != winId:
+                    runCommand("umbriel", "msg", "window-focus", activeId)
+                result = waitSettled(workspace)
+                acted = True
+                lastSeen.pop(workspace, None)
+                if not result:
+                    break
+                if set(result) == set(wins) and scoreOf(result) >= beforeScore - minHelp:
+                    tabu[(beforeSignature, beforeBucket, direction)] = now + tabuTtl
+                    logMessage(f"{workspace}: {winId[:6]} -> {direction} did not help, blocked")
+                else:
+                    logMessage(f"{workspace}: {len(result)} windows, {winId[:6]} -> {direction} "
+                               f"(neighbor x{ratio:.1f}), ratio {sizeRatio(result):.2f}")
+                break
+
+            reinsert = chooseReinsertMove(wins, tabu, now) if reinsertEnabled else None
+            if not reinsert:
+                if not pauseInfo or pauseInfo[0] != signature:
+                    logMessage(f"{workspace}: no moves, retry in {pauseTtl:.1f}s (ratio {sizeRatio(wins):.2f})")
+                pausedUntil[workspace] = (signature, now + pauseTtl)
+                continue
+            _, winId, targetId, key = reinsert
+            beforeScore = scoreOf(wins)
+            result = reinsertWindow(workspace, winId, targetId, activeId)
+            acted = True
+            lastSeen.pop(workspace, None)
+            if not result:
+                break
+            if set(result) == set(wins):
+                if scoreOf(result) >= beforeScore - minHelp:
+                    tabu[key] = now + tabuTtl
+                    reinsertFailures += 1
+                    logMessage(f"{workspace}: reinsert {winId[:6]} -> {targetId[:6]} did not help "
+                               f"({reinsertFailures}/3)")
+                    if reinsertFailures >= 3:
+                        reinsertEnabled = False
+                        logMessage("reinsert disabled: window returns to the wrong tile")
+                else:
+                    reinsertFailures = 0
+                    logMessage(f"{workspace}: {len(result)} windows, reinserted {winId[:6]} -> "
+                               f"{targetId[:6]}, ratio {sizeRatio(result):.2f}")
+            break
+        if len(tabu) > 2000:
+            tabu.clear()
+        if not acted:
+            time.sleep(pollInterval)
+
+
+def scriptPath():
+    return os.path.abspath(__file__)
+
+
+def report(kind, text):
+    print(f"[{kind}] {text}")
+
+
+def autostartCandidates():
+    override = os.environ.get("GREED_AUTOSTART_FILE")
+    if override:
+        return [override]
+    configHome = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    umbrielDir = os.path.join(configHome, "umbriel")
+    return [os.path.join(umbrielDir, "config", "autostart.toml"), os.path.join(umbrielDir, "config.toml")]
+
+
+def locateAutostart():
+    for path in autostartCandidates():
+        if not os.path.isfile(path):
+            continue
+        lines = open(path).read().splitlines(keepends=True)
+        for start, line in enumerate(lines):
+            if startPattern.match(line):
+                for end in range(start + 1, len(lines)):
+                    if endPattern.match(lines[end]):
+                        return path, lines, start, end
+                break
+    return None
+
+
+def resolveEntry(command):
+    parts = command.split()
+    if not parts:
+        return None
+    first = parts[0]
+    if os.path.isabs(first):
+        path = first
+    else:
+        path = shutil.which(first)
+        if not path or os.path.dirname(path) not in systemBinDirs:
+            return None
+    return os.path.realpath(path) if os.path.exists(path) else None
+
+
+def isGreedEntry(command):
+    parts = command.split()
+    return bool(parts) and os.path.basename(parts[0]) in ("greed", "umbriel-grid")
+
+
+def fixAutostart():
+    found = locateAutostart()
+    if not found:
+        report("warn", "no autostart list found in the Umbriel config; add \"" + scriptPath() + "\" manually")
+        return 0
+    path, lines, start, end = found
+    ownPath = os.path.realpath(scriptPath())
+    body, removed, kept, indent = [], [], False, "  "
+    for line in lines[start + 1:end]:
+        match = entryPattern.match(line)
+        if not match:
+            body.append(line)
+            continue
+        indent = match.group(1) or indent
+        command = match.group(2)
+        if not isGreedEntry(command):
+            body.append(line)
+        elif not kept and resolveEntry(command) == ownPath:
+            body.append(line)
+            kept = True
+        else:
+            removed.append(command)
+    if kept and not removed:
+        report("ok", "autostart entry present in " + path)
+        return 0
+    if not kept:
+        body.insert(0, f'{indent}"{scriptPath()}",\n')
+    shutil.copyfile(path, path + ".bak")
+    with open(path, "w") as handle:
+        handle.write("".join(lines[:start + 1] + body + lines[end:]))
+    if removed:
+        report("fixed", "removed stale or duplicate autostart entries: " + ", ".join(removed))
+    if not kept:
+        report("fixed", f"added autostart entry to {path} (backup: {path}.bak)")
+    return 0
+
+
+def fixExecutable():
+    path = scriptPath()
+    if os.access(path, os.X_OK):
+        report("ok", "script is executable")
+        return 0
+    try:
+        os.chmod(path, os.stat(path).st_mode | 0o111)
+    except OSError:
+        report("fail", f"{path} is not executable and cannot be changed")
+        return 1
+    report("fixed", f"made {path} executable")
+    return 0
+
+
+def checkUmbriel():
+    if not shutil.which("umbriel"):
+        report("fail", "umbriel was not found in PATH")
+        return 1
+    if takeSnapshot() is None:
+        report("warn", "cannot talk to umbriel; run this inside an Umbriel session")
+        return 0
+    report("ok", "umbriel is reachable")
+    return 0
+
+
+def fixDaemon():
+    if isRunning():
+        report("ok", "daemon is running")
+        return 0
+    subprocess.Popen([sys.executable, scriptPath(), "run"], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(20):
+        time.sleep(0.1)
+        if isRunning():
+            report("fixed", "daemon was not running, started it")
+            return 0
+    report("fail", "could not start the daemon; run 'greed' in a terminal to see the error")
+    return 1
+
+
+def checkPath():
+    directory = os.path.dirname(scriptPath())
+    if directory in os.environ.get("PATH", "").split(":"):
+        report("ok", "greed is in PATH")
+        return 0
+    report("warn", f"{directory} is not in PATH, so the 'greed' command is not found by name")
+    report("warn", "bash/zsh: echo 'export PATH=$HOME/.local/bin:$PATH' >> ~/.bashrc")
+    report("warn", "fish: fish_add_path ~/.local/bin")
+    return 0
+
+
+def checkEnabled():
+    if isDisabled():
+        report("warn", "balancing is disabled; run 'greed on' to enable it")
+    else:
+        report("ok", "balancing is enabled")
+    return 0
+
+
+def runFix():
+    if os.geteuid() == 0:
+        print("do not run 'greed fix' as root")
+        return 1
+    failures = 0
+    for step in (fixExecutable, checkUmbriel, fixAutostart, fixDaemon, checkPath, checkEnabled):
+        failures += step()
+    print("all good" if failures == 0 else f"{failures} problem(s) remain")
+    return 1 if failures else 0
+
+
+def printUsage():
+    print("usage: greed [run|on|off|toggle|status|fix]")
+    print("  run     start the balancing daemon (default)")
+    print("  on      enable balancing")
+    print("  off     disable balancing")
+    print("  toggle  switch between on and off")
+    print("  status  show whether it is enabled and running")
+    print("  fix     add greed to the Umbriel autostart and repair common problems")
+
+
+def main(argv):
+    command = argv[1] if len(argv) > 1 else "run"
+    if command == "run":
+        return runDaemon()
+    if command == "on":
+        setEnabled(True)
+        print("enabled")
+        notify("enabled")
+        return 0
+    if command == "off":
+        setEnabled(False)
+        print("disabled")
+        notify("disabled")
+        return 0
+    if command == "toggle":
+        enable = isDisabled()
+        setEnabled(enable)
+        text = "enabled" if enable else "disabled"
+        print(text)
+        notify(text)
+        return 0
+    if command == "fix":
+        return runFix()
+    if command == "status":
+        print("state: " + ("disabled" if isDisabled() else "enabled"))
+        print("daemon: " + ("running" if isRunning() else "not running"))
+        return 0
+    printUsage()
+    return 0 if command in ("-h", "--help", "help") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
